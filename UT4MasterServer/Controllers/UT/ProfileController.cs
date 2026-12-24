@@ -4,6 +4,7 @@ using UT4MasterServer.Authentication;
 using UT4MasterServer.Controllers.Epic;
 using UT4MasterServer.Models.DTO.Requests;
 using UT4MasterServer.Common;
+using UT4MasterServer.Common.Enums;
 using UT4MasterServer.Services.Scoped;
 using UT4MasterServer.Common.Helpers;
 using UT4MasterServer.Models.Database;
@@ -60,11 +61,17 @@ public sealed class ProfileController : JsonAPIController
 
 	private readonly AccountService accountService;
 	private readonly MatchmakingService matchmakingService;
+	private readonly TrustedGameServerService trustedGameServerService;
 
-	public ProfileController(ILogger<SessionController> logger, AccountService accountService, MatchmakingService matchmakingService) : base(logger)
+	public ProfileController(
+		ILogger<SessionController> logger,
+		AccountService accountService,
+		MatchmakingService matchmakingService,
+		TrustedGameServerService trustedGameServerService) : base(logger)
 	{
 		this.accountService = accountService;
 		this.matchmakingService = matchmakingService;
+		this.trustedGameServerService = trustedGameServerService;
 	}
 
 	[HttpPost("{id}/{clientKind}/QueryProfile")]
@@ -283,7 +290,20 @@ public sealed class ProfileController : JsonAPIController
 
 		if (isRequestSentFromServer && user.Session.AccountID.IsEmpty)
 		{
-			// it is "okay" to let any server handle anyone's XP since we have a limit on how much xp/h one can earn
+			// An accountless session proves nothing, any client can create one with client_credentials.
+			// Same rule as stats and ELO: only a trusted server that currently hosts the player may grant XP.
+			TrustedGameServer? trusted = await trustedGameServerService.GetAsync(user.Session.ClientID);
+			if (trusted is null || trusted.TrustLevel == GameServerTrust.Untrusted)
+			{
+				logger.LogWarning("Client {ClientID} tried to grant XP to {AccountID} without being a trusted server.", user.Session.ClientID, eid);
+				return Unauthorized();
+			}
+
+			if (!await matchmakingService.DoesClientOwnGameServerWithPlayerAsync(user.Session.ClientID, eid))
+			{
+				logger.LogWarning("Client {ClientID} tried to grant XP to {AccountID} who is not on any of its servers.", user.Session.ClientID, eid);
+				return Unauthorized();
+			}
 		}
 		else if (isRequestSentFromClient && user.Session.AccountID == eid)
 		{
@@ -302,6 +322,13 @@ public sealed class ProfileController : JsonAPIController
 
 		const double maxXPPerHour = 500.0;
 		var hoursSinceLastMatch = (DateTime.UtcNow - acc.LastMatchAt).TotalHours;
+
+		// XP can only be granted, never taken away
+		if (body.XPAmount < 0)
+		{
+			logger.LogWarning("{User} was sent a negative XP amount of {XP}. Ignoring it.", acc.ToString(), body.XPAmount);
+			body.XPAmount = 0;
+		}
 
 		// this is just some hard limit on max xp allowed per request/match
 		if (body.XPAmount > 300)
@@ -334,7 +361,11 @@ public sealed class ProfileController : JsonAPIController
 		obj.Add("profileChangesBaseRevision", revisionNumber - 1);
 		var profileChanges = new JArray();
 		{
-			acc.LastMatchAt = DateTime.UtcNow;
+			// a request that grants nothing must not restart the rate limit window
+			if (body.XPAmount > 0)
+			{
+				acc.LastMatchAt = DateTime.UtcNow;
+			}
 			profileChanges.Add(new JObject()
 			{
 				{ "changeType", "statModified" },
