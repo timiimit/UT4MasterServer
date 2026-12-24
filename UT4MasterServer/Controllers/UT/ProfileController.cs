@@ -305,12 +305,13 @@ public sealed class ProfileController : JsonAPIController
 				return Unauthorized();
 			}
 		}
-		else if (isRequestSentFromClient && user.Session.AccountID == eid)
-		{
-			// it is "okay" to let client modify his own XP since we have a limit on how much xp/h one can earn
-		}
 		else
 		{
+          if (isRequestSentFromClient && user.Session.AccountID == eid)
+			{
+				logger.LogWarning("Player {AccountID} attempted to self-grant XP via client path.", eid);
+			}
+
 			return Unauthorized();
 		}
 
